@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { parseAddons, addonSqft, addonSummary, withExtraTopcoat, SQFT_PER_STEP, SQFT_PER_STAIRCASE, VERTICAL_DEFAULT_IN } from "./addons.js";
 import {
-  POUNDS_FROM, LB_TOLERANCE, LB_ITEMS, LB_PRODUCTS, SL1100_COLORS, SL1100_ACTIVATORS, buildPoundLines, containerPlan, containerLb,
+  POUNDS_FROM, LB_TOLERANCE, LB_ITEMS, LB_PRODUCTS, SL1100_COLORS, SL1100_ACTIVATORS, PA_SPEEDS, buildPoundLines, containerPlan, containerLb,
   weighInLb, sealedSummary, density as densityOf, lb, round1, isTestVersion, poundsActive, testLoadouts, saveTestLoadouts,
 } from "./pounds.js";
 
@@ -82,7 +82,7 @@ const SYSTEMS = [
   { id: "mvb_polyurea_flake", label: "MVB + Polyurea + Flake + Polyaspartic", coats: ["MVB", "POLYUREA", "flake", "POLYASPARTIC"] },
   { id: "fc1150_flake", label: "1150FC Base + Flake + Polyaspartic", coats: ["FC1150", "flake", "POLYASPARTIC"] },
   { id: "full_poly", label: "Full Polyaspartic (Base + Flake + Top)", coats: ["POLYASPARTIC_BASE", "flake", "POLYASPARTIC"] },
-  { id: "hwu", label: "Epoxy Base + High-Wear Urethane", coats: ["EPOXY_BASE", "HWU_TOP"] },
+  { id: "hwu", label: "1100SL Epoxy Base + High-Wear Urethane", coats: ["EPOXY_BASE", "HWU_TOP"] },
   { id: "grind_clear", label: "Grind & Clear (971 EPS)", coats: ["EPS_971"] },
 ];
 
@@ -554,6 +554,7 @@ export default function App() {
   const [densities, setDensities] = useState({});
   const [sl1100ColorId, setSl1100ColorId] = useState("CLEAR");
   const [sl1100ActivatorId, setSl1100ActivatorId] = useState("SL1100_ACT");
+  const [paSpeedId, setPaSpeedId] = useState("");
   const [weighIns, setWeighIns] = useState({});
   const testMode = isTestVersion();
   const lbMode = poundsActive(todayIso());
@@ -566,11 +567,12 @@ export default function App() {
   // verticals and stairs add sq ft to every coat; an extra topcoat adds that product over the whole area
   const coatedSf = sf > 0 ? sf + addonSqft(addons).total : 0;
   const takesSl1100 = system.coats.includes("EPOXY_BASE");
+  const takesPolyaspartic = system.coats.some((c) => c === "POLYASPARTIC" || c === "POLYASPARTIC_BASE") || addons.extraTopcoat === "POLYASPARTIC";
   const lines = useMemo(
     () => lbMode
-      ? buildLinesInPounds(system, { baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId }, coatedSf, addons.extraTopcoat, densities)
+      ? buildLinesInPounds(system, { baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, paSpeedId }, coatedSf, addons.extraTopcoat, densities)
       : withExtraTopcoat(buildMaterialLines(system, { baseColorId, flakeTypeId, flakeColor }, coatedSf), EXTRA_TOPCOATS[addons.extraTopcoat], coatedSf, roundUpTo, qty),
-    [lbMode, system, baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, coatedSf, addons.extraTopcoat, densities]
+    [lbMode, system, baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, paSpeedId, coatedSf, addons.extraTopcoat, densities]
   );
   const returnLines = useMemo(() => normalizeReturnLines(selectedReturnJob), [selectedReturnJob]);
   const needsReturnExplanation = mode === "RETURN" && selectedReturnJob ? returnExplanationNeeded(returnLines, lineQuantities, weighIns, densities) : false;
@@ -580,7 +582,7 @@ export default function App() {
   // loadout defaults: load the recommended quantity
   useEffect(() => {
     if (mode !== "LOADOUT") return;
-    const key = `${systemId}|${baseColorId}|${flakeTypeId}|${flakeColor}|${coatedSf}|${addons.extraTopcoat}|${sl1100ColorId}|${sl1100ActivatorId}|${JSON.stringify(densities)}`;
+    const key = `${systemId}|${baseColorId}|${flakeTypeId}|${flakeColor}|${coatedSf}|${addons.extraTopcoat}|${sl1100ColorId}|${sl1100ActivatorId}|${paSpeedId}|${JSON.stringify(densities)}`;
     if (key === lastDefaultsKey.current) return;
     lastDefaultsKey.current = key;
     const defaults = {};
@@ -592,7 +594,7 @@ export default function App() {
     });
     setLineQuantities(defaults);
     setWeighIns(weighDefaults);
-  }, [mode, systemId, baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, coatedSf, addons.extraTopcoat, densities, lines]);
+  }, [mode, systemId, baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, paSpeedId, coatedSf, addons.extraTopcoat, densities, lines]);
 
   // densities from the tracker sheet's Densities tab (Luke's weighed gallons); the SDS values are the fallback
   useEffect(() => {
@@ -736,6 +738,10 @@ export default function App() {
     const submissionLines = isReturn ? returnLines : lines;
 
     if (!isReturn) {
+      if (lbMode && takesPolyaspartic && !paSpeedId) {
+        setStatus({ type: "error", text: "Pick the polyaspartic speed you're loading." });
+        return;
+      }
       if (lbMode && lines.some((line) => isLbLine(line) && weighInLb(densities, line.materialId, weighIns[line.lineKey]) <= 0)) {
         setStatus({ type: "error", text: "Every liquid needs something on the trailer: sealed containers, an opened container's weight, or both." });
         return;
@@ -957,6 +963,16 @@ export default function App() {
                         : `Base coat key says ${BASE_COLORS.find((b) => b.id === BASE_FOR_FLAKE[flakeColor]).label} for ${colorLabel(flakeColor)}. Only change it if the work order says so.`}
                     </div>
                   )}
+                </div>
+              )}
+
+              {lbMode && takesPolyaspartic && (
+                <div>
+                  <SelectField label="Polyaspartic speed *" value={paSpeedId} onChange={setPaSpeedId}>
+                    <option value="">Pick the speed</option>
+                    {PA_SPEEDS.map((sp) => <option key={sp.id} value={sp.id}>{sp.label}</option>)}
+                  </SelectField>
+                  <div className="fieldHint baseKeyHint">Each speed is its own inventory item, so we can see which speeds are on the shelf before the weather turns.</div>
                 </div>
               )}
 

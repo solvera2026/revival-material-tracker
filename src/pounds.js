@@ -38,9 +38,10 @@ const BASE_COLOR_NAMES = { GRAY: "Gray", TAN: "Tan", CLEAR: "Clear" };
 
 /** Inventory items weighed in pounds. containers = sealed sizes crews load (label gallons). */
 export const LB_ITEMS = {
-  POLYUREA_ISO: { name: "Polyurea Part A (ISO)", densityKey: "POLYUREA_ISO", containers: [C(5, "5-gal pail"), C(0.5, "1/2-gal can")] },
+  // Revival usually buys polyurea as 15-gal kits (5-gal pails), so the load plan uses pails; the 1.5-gal kit cans stay countable.
+  POLYUREA_ISO: { name: "Polyurea Part A (ISO)", densityKey: "POLYUREA_ISO", preferLargest: true, containers: [C(5, "5-gal pail"), C(0.5, "1/2-gal can")] },
   ...Object.fromEntries(Object.entries(BASE_COLOR_NAMES).map(([id, n]) => [`POLYUREA_POLYOL_${id}`,
-    { name: `Polyurea Polyol Base - ${n}`, densityKey: "POLYUREA_POLYOL", containers: [C(5, "5-gal pail"), C(1, "1-gal can")] }])),
+    { name: `Polyurea Polyol Base - ${n}`, densityKey: "POLYUREA_POLYOL", preferLargest: true, containers: [C(5, "5-gal pail"), C(1, "1-gal can")] }])),
   ...Object.fromEntries(Object.entries(BASE_COLOR_NAMES).map(([id, n]) => [`FC1150_BASE_${id}`,
     { name: `1150FC Base - ${n}`, densityKey: "FC1150_BASE", containers: [C(2, "2-gal pail")] }])),
   FC1150_ACT: { name: "1150FC Activator", densityKey: "FC1150_ACT", containers: [C(1, "1-gal can")] },
@@ -51,7 +52,10 @@ export const LB_ITEMS = {
   SL1100_BASE_HAZE_GRAY: { name: "1100SL Base - Haze Gray", densityKey: "SL1100_BASE_HAZE_GRAY", containers: [C(2, "2-gal pail")] },
   SL1100_ACT: { name: "1100SL Activator", densityKey: "SL1100_ACT", containers: [C(1, "1-gal can")] },
   SL1100_FAST_ACT: { name: "1100SL Fast Activator", densityKey: "SL1100_FAST_ACT", containers: [C(1, "1-gal can")] },
-  PA_HS_BASE: { name: "Polyaspartic HS Base", densityKey: "PA_HS_BASE", containers: [C(5, "5-gal pail")] },
+  // Each speed is its own item so inventory shows the mix of speeds on the shelf; all four share one density.
+  PA_HS_BASE: { name: "Polyaspartic HS Base (pick the speed above)", densityKey: "PA_HS_BASE", containers: [C(5, "5-gal pail")] },
+  ...Object.fromEntries([["SLOW", "Slow"], ["MEDIUM", "Medium"], ["FAST", "Fast"], ["XSLOW", "Extra Slow"]].map(([id, n]) => [`PA_HS_BASE_${id}`,
+    { name: `Polyaspartic HS Base - ${n}`, densityKey: "PA_HS_BASE", containers: [C(5, "5-gal pail")] }])),
   PA_HS_ACT: { name: "Polyaspartic HS Activator", densityKey: "PA_HS_ACT", containers: [C(5, "5-gal pail")] },
   HWU_BASE: { name: "High Wear Urethane Base", densityKey: "HWU_BASE", containers: [C(HWU_BASE_GAL, "kit base can")] },
   HWU_ACT: { name: "High Wear Urethane Activator", densityKey: "HWU_ACT", containers: [C(HWU_ACT_GAL, "kit activator can")] },
@@ -61,6 +65,12 @@ export const SL1100_COLORS = [
   { id: "CLEAR", label: "Clear" },
   { id: "LIGHT_GRAY", label: "Light Gray" },
   { id: "HAZE_GRAY", label: "Haze Gray" },
+];
+export const PA_SPEEDS = [
+  { id: "XSLOW", label: "Extra Slow" },
+  { id: "SLOW", label: "Slow" },
+  { id: "MEDIUM", label: "Medium" },
+  { id: "FAST", label: "Fast" },
 ];
 export const SL1100_ACTIVATORS = [
   { id: "SL1100_ACT", label: "Standard activator" },
@@ -76,7 +86,7 @@ export const LB_PRODUCTS = {
   FC1150: { safetyUnits: 3, parts: [{ role: "Base", perUnitGal: 2 / 3, base: "FC1150_BASE" }, { role: "Activator", perUnitGal: 1 / 3, item: "FC1150_ACT" }] },
   MVB: { safetyUnits: 3, parts: [{ role: "Base", perUnitGal: 2 / 3, item: "MVB_BASE" }, { role: "Activator", perUnitGal: 1 / 3, item: "MVB_ACT" }] },
   EPOXY_BASE: { safetyUnits: 3, parts: [{ role: "Base", perUnitGal: 2 / 3, sl1100: "base" }, { role: "Activator", perUnitGal: 1 / 3, sl1100: "activator" }] },
-  POLYASPARTIC: { safetyUnits: 4, parts: [{ role: "Base", perUnitGal: 1 / 2, item: "PA_HS_BASE" }, { role: "Activator", perUnitGal: 1 / 2, item: "PA_HS_ACT" }] },
+  POLYASPARTIC: { safetyUnits: 4, parts: [{ role: "Base", perUnitGal: 1 / 2, paSpeed: true }, { role: "Activator", perUnitGal: 1 / 2, item: "PA_HS_ACT" }] },
   HWU_TOP: { safetyUnits: 1, unitLabel: "kit", parts: [{ role: "Base", perUnitGal: HWU_BASE_GAL, item: "HWU_BASE" }, { role: "Activator", perUnitGal: HWU_ACT_GAL, item: "HWU_ACT" }] },
 };
 
@@ -99,6 +109,11 @@ export const lb = (n) => round1(n).toFixed(1);
 export function containerPlan(densities, itemId, needLb) {
   const item = LB_ITEMS[itemId];
   const sizes = [...item.containers].sort((a, b) => b.gal - a.gal);
+  if (item.preferLargest) {
+    const counts = Object.fromEntries(sizes.map((c) => [c.label, 0]));
+    counts[sizes[0].label] = Math.max(0, Math.ceil((needLb - 0.15) / containerLb(densities, itemId, sizes[0])));
+    return counts;
+  }
   const counts = {};
   let left = needLb;
   sizes.forEach((c, i) => {
@@ -132,6 +147,7 @@ export function sealedSummary(itemId, w) {
 
 function itemFor(part, opts, colorId) {
   if (part.item) return part.item;
+  if (part.paSpeed) return opts.paSpeedId ? `PA_HS_BASE_${opts.paSpeedId}` : "PA_HS_BASE";
   if (part.base) return `${part.base}_${colorId}`;
   if (part.sl1100 === "base") return `SL1100_BASE_${opts.sl1100ColorId || "CLEAR"}`;
   return opts.sl1100ActivatorId || "SL1100_ACT";
