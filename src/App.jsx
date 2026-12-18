@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { parseAddons, addonSqft, addonSummary, withExtraTopcoat, SQFT_PER_STEP, SQFT_PER_STAIRCASE, VERTICAL_DEFAULT_IN } from "./addons.js";
+import {
+  POUNDS_FROM, LB_TOLERANCE, LB_ITEMS, LB_PRODUCTS, SL1100_COLORS, SL1100_ACTIVATORS, PA_SPEEDS, buildPoundLines, containerPlan, containerLb,
+  weighInLb, sealedSummary, density as densityOf, lb, round1, isTestVersion, poundsActive, testLoadouts, saveTestLoadouts,
+} from "./pounds.js";
 
 const PRIMARY = "#111111";
 const ACCENT = "#fdd105";
@@ -17,7 +21,7 @@ const MATERIALS = {
   POLYUREA: { name: "Polyurea Basecoat", category: "Base Coat", coverage: 200, unit: "gal", step: 0.25, kitGallons: 15, ratio: "2:1", safety: 3, color: BASE_RED },
   FC1150: { name: "1150FC Basecoat", category: "Base Coat", coverage: 125, unit: "kit", kitGallons: 3, ratio: "2:1", safety: 1, color: BASE_RED },
   MVB: { name: "MVB Moisture Barrier", category: "Moisture Barrier", coverage: 125, unit: "kit", kitGallons: 3, ratio: "2:1", safety: 1, color: PURPLE },
-  EPOXY_BASE: { id: "EPOXY_BASE", name: "Epoxy Basecoat", category: "Base Coat", coverage: 150, unit: "kit", kitGallons: 3, ratio: "2:1", safety: 1, color: BASE_RED },
+  EPOXY_BASE: { id: "EPOXY_BASE", name: "1100SL Epoxy Basecoat", category: "Base Coat", coverage: 150, unit: "kit", kitGallons: 3, ratio: "2:1", safety: 1, color: BASE_RED },
   POLYASPARTIC: { id: "POLYASPARTIC", name: "Polyaspartic Topcoat", category: "Topcoat", coverage: 125, unit: "gal", step: 0.25, kitGallons: 10, ratio: "1:1", safety: 4, color: BLUE },
   HWU_TOP: { id: "HWU_TOP", name: "High-Wear Urethane Topcoat", category: "Topcoat", coverage: 600, unit: "gal", step: 1, kitGallons: 1, ratio: "single", safety: 1, color: BLUE },
   EPS_971: { id: "EPS_971", name: "971 EPS Epoxy Siloxane", category: "Clear Coat", coverage: 300, unit: "gal", step: 1, kitGallons: 1, ratio: "single", safety: 1, color: BLUE },
@@ -78,7 +82,7 @@ const SYSTEMS = [
   { id: "mvb_polyurea_flake", label: "MVB + Polyurea + Flake + Polyaspartic", coats: ["MVB", "POLYUREA", "flake", "POLYASPARTIC"] },
   { id: "fc1150_flake", label: "1150FC Base + Flake + Polyaspartic", coats: ["FC1150", "flake", "POLYASPARTIC"] },
   { id: "full_poly", label: "Full Polyaspartic (Base + Flake + Top)", coats: ["POLYASPARTIC_BASE", "flake", "POLYASPARTIC"] },
-  { id: "hwu", label: "Epoxy Base + High-Wear Urethane", coats: ["EPOXY_BASE", "HWU_TOP"] },
+  { id: "hwu", label: "1100SL Epoxy Base + High-Wear Urethane", coats: ["EPOXY_BASE", "HWU_TOP"] },
   { id: "grind_clear", label: "Grind & Clear (971 EPS)", coats: ["EPS_971"] },
 ];
 
@@ -112,8 +116,16 @@ function todayIso() {
 function quantitiesDiffer(a, b) {
   return Math.abs(safeNumber(a) - safeNumber(b)) > 0.000001;
 }
-function returnExplanationNeeded(lines, lineQuantities) {
-  return lines.some((line) => quantitiesDiffer(lineQuantities[line.lineKey], line.safetyQty));
+function returnExplanationNeeded(lines, lineQuantities, weighIns, densities) {
+  return lines.some((line) => {
+    if (line.unit === "lb" && LB_ITEMS[line.materialId]) {
+      const w = (weighIns || {})[line.lineKey];
+      if (!w || w.partial === "") return false;
+      const expectedBack = Math.max(0, line.actualQty - line.expectedUse);
+      return Math.abs(weighInLb(densities, line.materialId, w) - expectedBack) > LB_TOLERANCE;
+    }
+    return quantitiesDiffer(lineQuantities[line.lineKey], line.safetyQty);
+  });
 }
 function splitRatio(total, ratio) {
   if (ratio === "1:1") return { partA: total / 2, partB: total / 2 };
@@ -202,6 +214,49 @@ function buildMaterialLines(system, opts, squareFeet) {
     });
   }
   return lines;
+}
+
+/**
+ * Pounds version (from Jan 4, 2027): every liquid is split into its weighed parts (base and activator, each color its
+ * own item). Flake, quartz and 971 EPS stay as they were. The extra topcoat is added to the same product.
+ */
+function buildLinesInPounds(system, opts, squareFeet, extraKey, densities) {
+  const sf = safeNumber(squareFeet);
+  if (!system || sf <= 0) return [];
+  const gallonLines = buildMaterialLines(system, opts, sf);
+  const units = {};
+  const order = [];
+  const add = (key, u) => { if (!(key in units)) { units[key] = 0; order.push(key); } units[key] += u; };
+  system.coats.forEach((coat) => {
+    if (coat === "flake") { order.push("flake"); return; }
+    const key = coat === "POLYASPARTIC_BASE" ? "POLYASPARTIC" : coat;
+    add(key, sf / MATERIALS[key].coverage);
+  });
+  const extra = EXTRA_TOPCOATS[extraKey];
+  if (extra) add(extra.materialId, sf / extra.coverage);
+  const baseColor = BASE_COLORS.find((c) => c.id === opts.baseColorId) || BASE_COLORS[0];
+  const baseShares = baseColor.parts ? baseColor.parts.map(([id, , share]) => [id, share]) : [[baseColor.id, 1]];
+  const coatsOfPoly = system.coats.filter((c) => c === "POLYASPARTIC" || c === "POLYASPARTIC_BASE").length;
+  const noteOf = (key) => [
+    key === "POLYASPARTIC" && coatsOfPoly > 1 ? `, ${coatsOfPoly} coats` : "",
+    extra && extra.materialId === key ? ", includes the extra coat" : "",
+    (key === "POLYUREA" || key === "FC1150") && baseColor.id === "BLACK" ? "; add black tint" : "",
+  ].join("");
+  const out = [];
+  order.forEach((key) => {
+    if (LB_PRODUCTS[key]) {
+      out.push(...buildPoundLines([key], units, opts, densities, baseShares, (k) => MATERIALS[k].category, (k) => MATERIALS[k].color, noteOf));
+    } else {
+      // flake / quartz / 971 EPS: same as the gallon version
+      const g = gallonLines.find((l) => (key === "flake" ? l.lineKey === "flake" : l.lineKey === key));
+      if (g) out.push(g);
+    }
+  });
+  return out;
+}
+
+function emptyWeighIn() {
+  return { sealed: {}, partial: "", firstWeigh: false };
 }
 
 // ---------- small components ----------
@@ -326,6 +381,98 @@ function MaterialCard({ line, value, onChange }) {
   );
 }
 
+/** Sealed containers (counted) plus an opened container (weighed) for one part, in pounds. */
+function WeighInFields({ itemId, densities, value, onChange, prelaunchQuestion }) {
+  const item = LB_ITEMS[itemId];
+  const w = value || emptyWeighIn();
+  const setCount = (label, n) => onChange({ ...w, sealed: { ...w.sealed, [label]: Math.max(0, n) } });
+  return (
+    <div className="weighIn">
+      {item.containers.map((c) => {
+        const n = Number(w.sealed[c.label]) || 0;
+        return (
+          <div className="sealedRow" key={c.label}>
+            <div className="sealedLabel">Sealed {c.label}<span>{lb(containerLb(densities, itemId, c))} lb each, don't weigh</span></div>
+            <div className="stepper">
+              <button type="button" onClick={() => setCount(c.label, n - 1)} aria-label={`One less ${c.label}`}>-</button>
+              <div className="stepperNum">{n}</div>
+              <button type="button" onClick={() => setCount(c.label, n + 1)} aria-label={`One more ${c.label}`}>+</button>
+            </div>
+          </div>
+        );
+      })}
+      <div className="qtyInputWrap">
+        <div className="qtyInputLabel">Opened container on the scale<span className="subHint">Tare with an empty pail of the same size first. 0 if none.</span></div>
+        <input className="qtyInput" type="number" inputMode="decimal" min="0" step="0.1" placeholder="0" value={w.partial}
+          onChange={(event) => onChange({ ...w, partial: event.target.value })} />
+        <div className="qtyUnit">lb</div>
+      </div>
+      {prelaunchQuestion && Number(w.partial) > 0 && (
+        <label className="checkRow">
+          <input type="checkbox" checked={!!w.firstWeigh} onChange={(event) => onChange({ ...w, firstWeigh: event.target.checked })} />
+          <span>This container was opened before {formatShortDate(POUNDS_FROM)} and this is the first time it's been weighed</span>
+        </label>
+      )}
+      <div className="weighTotal">Total: <strong>{lb(weighInLb(densities, itemId, w))} lb</strong></div>
+    </div>
+  );
+}
+
+function formatShortDate(iso) {
+  const [y, m, d] = String(iso).split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+function LbMaterialCard({ line, densities, value, onChange }) {
+  return (
+    <div className="materialCard" style={{ borderColor: line.color }}>
+      <div className="materialTitleRow">
+        <div>
+          <div className="materialCategory">{line.category}</div>
+          <div className="materialName">{line.materialName}</div>
+          <div className="materialDetail">{line.detail}</div>
+        </div>
+        <div className="materialLoad" style={{ color: line.color }}>
+          <div className="materialLoadNum lbNum">{lb(line.recommendedLoad)}</div>
+          <div className="materialLoadUnit">load lb</div>
+        </div>
+      </div>
+      <div className="useVsLoad">
+        <div className="metricBox"><div className="metricLabel">Should use</div><div className="metricValue">{lb(line.expectedUse)} lb</div></div>
+        <div className="metricBox safety"><div className="metricLabel">Safety margin</div><div className="metricValue">{lb(line.safetyQty)} lb</div></div>
+      </div>
+      <div className="qtyInputLabel loadedHeading">What's going on the trailer</div>
+      <WeighInFields itemId={line.materialId} densities={densities} value={value} onChange={(w) => onChange(line.lineKey, w)} prelaunchQuestion />
+    </div>
+  );
+}
+
+function LbReturnCard({ line, densities, value, onChange }) {
+  const returned = weighInLb(densities, line.materialId, value);
+  const expectedReturn = round1(Math.max(0, line.actualQty - line.expectedUse));
+  return (
+    <div className="materialCard returnCard" style={{ borderColor: line.color }}>
+      <div className="materialTitleRow">
+        <div>
+          <div className="materialCategory">{line.category}</div>
+          <div className="materialName">{line.materialName}</div>
+          <div className="materialDetail">Count the sealed containers that came back and weigh any opened one. Enter 0 if nothing came back.</div>
+        </div>
+        <div className="materialLoad" style={{ color: line.color }}>
+          <div className="materialLoadNum lbNum">{lb(line.actualQty)}</div>
+          <div className="materialLoadUnit">loaded lb</div>
+        </div>
+      </div>
+      <div className="returnMetrics">
+        <span>Should use: <strong>{lb(line.expectedUse)} lb</strong></span>
+        <span>Expected back: <strong>{lb(expectedReturn)} lb</strong> (within {LB_TOLERANCE} lb is on target)</span>
+        {value && value.partial !== "" && <span>Used on the job: <strong>{lb(line.actualQty - returned)} lb</strong></span>}
+      </div>
+      <WeighInFields itemId={line.materialId} densities={densities} value={value} onChange={(w) => onChange(line.lineKey, w)} />
+    </div>
+  );
+}
+
 function getMaterialColor(category) {
   const c = String(category || "").toLowerCase();
   if (c.includes("moisture")) return PURPLE;
@@ -345,7 +492,7 @@ function normalizeReturnLines(job) {
     safetyQty: safeNumber(line.safetyQty),
     recommendedLoad: safeNumber(line.recommendedLoad),
     actualQty: safeNumber(line.actualQty || line.recommendedLoad),
-    step: String(line.unit).toLowerCase() === "kit" || line.materialId === "HWU_TOP" || line.materialId === "EPS_971" ? 1 : 0.25,
+    step: String(line.unit).toLowerCase() === "lb" ? 0.1 : String(line.unit).toLowerCase() === "kit" || line.materialId === "HWU_TOP" || line.materialId === "EPS_971" ? 1 : 0.25,
     color: getMaterialColor(line.category),
   }));
 }
@@ -404,6 +551,13 @@ export default function App() {
   const [addons, setAddons] = useState(EMPTY_ADDONS);
   const [addonNote, setAddonNote] = useState("");
   const lastDefaultsKey = useRef("");
+  const [densities, setDensities] = useState({});
+  const [sl1100ColorId, setSl1100ColorId] = useState("CLEAR");
+  const [sl1100ActivatorId, setSl1100ActivatorId] = useState("SL1100_ACT");
+  const [paSpeedId, setPaSpeedId] = useState("");
+  const [weighIns, setWeighIns] = useState({});
+  const testMode = isTestVersion();
+  const lbMode = poundsActive(todayIso());
 
   const system = SYSTEMS.find((item) => item.id === systemId) || SYSTEMS[0];
   const hasFlake = system.coats.includes("flake");
@@ -412,24 +566,46 @@ export default function App() {
   const sf = safeNumber(squareFeet || 0);
   // verticals and stairs add sq ft to every coat; an extra topcoat adds that product over the whole area
   const coatedSf = sf > 0 ? sf + addonSqft(addons).total : 0;
+  const takesSl1100 = system.coats.includes("EPOXY_BASE");
+  const takesPolyaspartic = system.coats.some((c) => c === "POLYASPARTIC" || c === "POLYASPARTIC_BASE") || addons.extraTopcoat === "POLYASPARTIC";
   const lines = useMemo(
-    () => withExtraTopcoat(buildMaterialLines(system, { baseColorId, flakeTypeId, flakeColor }, coatedSf), EXTRA_TOPCOATS[addons.extraTopcoat], coatedSf, roundUpTo, qty),
-    [system, baseColorId, flakeTypeId, flakeColor, coatedSf, addons.extraTopcoat]
+    () => lbMode
+      ? buildLinesInPounds(system, { baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, paSpeedId }, coatedSf, addons.extraTopcoat, densities)
+      : withExtraTopcoat(buildMaterialLines(system, { baseColorId, flakeTypeId, flakeColor }, coatedSf), EXTRA_TOPCOATS[addons.extraTopcoat], coatedSf, roundUpTo, qty),
+    [lbMode, system, baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, paSpeedId, coatedSf, addons.extraTopcoat, densities]
   );
   const returnLines = useMemo(() => normalizeReturnLines(selectedReturnJob), [selectedReturnJob]);
-  const needsReturnExplanation = mode === "RETURN" && selectedReturnJob ? returnExplanationNeeded(returnLines, lineQuantities) : false;
+  const needsReturnExplanation = mode === "RETURN" && selectedReturnJob ? returnExplanationNeeded(returnLines, lineQuantities, weighIns, densities) : false;
+  const isLbLine = (line) => line.unit === "lb" && !!LB_ITEMS[line.materialId];
   const otherFlake = hasFlake && flakeType.hasColor && flakeColor === OTHER_COLOR;
 
   // loadout defaults: load the recommended quantity
   useEffect(() => {
     if (mode !== "LOADOUT") return;
-    const key = `${systemId}|${baseColorId}|${flakeTypeId}|${flakeColor}|${coatedSf}|${addons.extraTopcoat}`;
+    const key = `${systemId}|${baseColorId}|${flakeTypeId}|${flakeColor}|${coatedSf}|${addons.extraTopcoat}|${sl1100ColorId}|${sl1100ActivatorId}|${paSpeedId}|${JSON.stringify(densities)}`;
     if (key === lastDefaultsKey.current) return;
     lastDefaultsKey.current = key;
     const defaults = {};
-    lines.forEach((line) => { defaults[line.lineKey] = line.recommendedLoad; });
+    const weighDefaults = {};
+    lines.forEach((line) => {
+      defaults[line.lineKey] = line.recommendedLoad;
+      // pounds: start with the sealed containers that cover the recommended load; opened containers are typed in
+      if (isLbLine(line)) weighDefaults[line.lineKey] = { sealed: { ...line.plan }, partial: "", firstWeigh: false };
+    });
     setLineQuantities(defaults);
-  }, [mode, systemId, baseColorId, flakeTypeId, flakeColor, coatedSf, addons.extraTopcoat, lines]);
+    setWeighIns(weighDefaults);
+  }, [mode, systemId, baseColorId, flakeTypeId, flakeColor, sl1100ColorId, sl1100ActivatorId, paSpeedId, coatedSf, addons.extraTopcoat, densities, lines]);
+
+  // densities from the tracker sheet's Densities tab (Luke's weighed gallons); the SDS values are the fallback
+  useEffect(() => {
+    if (!lbMode) return;
+    let ignore = false;
+    fetch("/.netlify/functions/material-api?action=densities")
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((data) => { if (!ignore && data && data.densities && typeof data.densities === "object") setDensities(data.densities); })
+      .catch(() => {});
+    return () => { ignore = true; };
+  }, [lbMode]);
 
   // crew roster (names exactly as in Gusto)
   useEffect(() => {
@@ -455,6 +631,7 @@ export default function App() {
   // open loadouts for returns
   useEffect(() => {
     if (mode !== "RETURN") return;
+    if (testMode) { setOpenJobs(testLoadouts()); return; }
     let ignore = false;
     fetch("/.netlify/functions/material-api?action=openJobs")
       .then((r) => (r.ok ? r.json() : Promise.reject()))
@@ -524,11 +701,16 @@ export default function App() {
     setWorkingSolo(false);
     setAddons(EMPTY_ADDONS);
     setAddonNote("");
+    setWeighIns({});
     lastDefaultsKey.current = "";
   }
 
   function handleQtyChange(lineKey, value) {
     setLineQuantities((current) => ({ ...current, [lineKey]: value }));
+  }
+
+  function handleWeighIn(lineKey, value) {
+    setWeighIns((current) => ({ ...current, [lineKey]: value }));
   }
 
   function applyOpenJob(value) {
@@ -543,8 +725,10 @@ export default function App() {
     setCrewMembers(loadedCrew);
     setWorkingSolo(loadedCrew.length === 0);
     const defaults = {};
-    normalizeReturnLines(match).forEach((line) => { defaults[line.lineKey] = ""; });
+    const weighDefaults = {};
+    normalizeReturnLines(match).forEach((line) => { defaults[line.lineKey] = ""; weighDefaults[line.lineKey] = emptyWeighIn(); });
     setLineQuantities(defaults);
+    setWeighIns(weighDefaults);
   }
 
   async function handleSubmit(event) {
@@ -554,6 +738,14 @@ export default function App() {
     const submissionLines = isReturn ? returnLines : lines;
 
     if (!isReturn) {
+      if (lbMode && takesPolyaspartic && !paSpeedId) {
+        setStatus({ type: "error", text: "Pick the polyaspartic speed you're loading." });
+        return;
+      }
+      if (lbMode && lines.some((line) => isLbLine(line) && weighInLb(densities, line.materialId, weighIns[line.lineKey]) <= 0)) {
+        setStatus({ type: "error", text: "Every liquid needs something on the trailer: sealed containers, an opened container's weight, or both." });
+        return;
+      }
       if (!customerName.trim() || !crewLead || !signature.trim() || sf <= 0 || !workDate || submissionLines.length === 0) {
         setStatus({ type: "error", text: "Pick the job, crew lead, work date, square footage, and sign before submitting." });
         return;
@@ -575,11 +767,14 @@ export default function App() {
         setStatus({ type: "error", text: `Confirm who was on the job today with ${crewLead}, or tap "Just me".` });
         return;
       }
-      if (submissionLines.some((line) => lineQuantities[line.lineKey] === undefined || lineQuantities[line.lineKey] === "")) {
-        setStatus({ type: "error", text: "Enter a return quantity for each material. Use 0 if none came back." });
+      const missing = submissionLines.some((line) => isLbLine(line)
+        ? !weighIns[line.lineKey] || weighIns[line.lineKey].partial === ""
+        : lineQuantities[line.lineKey] === undefined || lineQuantities[line.lineKey] === "");
+      if (missing) {
+        setStatus({ type: "error", text: "Enter what came back for each material. For pounds, fill the opened-container box (0 if none)." });
         return;
       }
-      if (returnExplanationNeeded(submissionLines, lineQuantities) && !notes.trim()) {
+      if (returnExplanationNeeded(submissionLines, lineQuantities, weighIns, densities) && !notes.trim()) {
         setStatus({ type: "error", text: "Add an explanation when the returned amount is above or below the expected return." });
         return;
       }
@@ -601,18 +796,65 @@ export default function App() {
       notes: notes.trim(),
       addons: isReturn ? "" : addonSummary(addons),
       coatedSquareFeet: isReturn ? "" : coatedSf,
-      lines: submissionLines.map((line) => ({
-        materialId: line.materialId,
-        materialName: line.materialName,
-        category: line.category,
-        unit: line.unit,
-        expectedUse: Number(line.expectedUse || 0),
-        safetyQty: Number(line.safetyQty || 0),
-        recommendedLoad: Number(line.recommendedLoad || 0),
-        actualQty: isReturn ? 0 : Number(lineQuantities[line.lineKey] || 0),
-        returnQty: isReturn ? Number(lineQuantities[line.lineKey] || 0) : 0,
-      })),
+      units: lbMode ? "lb" : "gal",
+      lines: submissionLines.map((line) => {
+        const base = {
+          materialId: line.materialId,
+          materialName: line.materialName,
+          category: line.category,
+          unit: line.unit,
+          expectedUse: Number(line.expectedUse || 0),
+          safetyQty: Number(line.safetyQty || 0),
+          recommendedLoad: Number(line.recommendedLoad || 0),
+          actualQty: isReturn ? 0 : Number(lineQuantities[line.lineKey] || 0),
+          returnQty: isReturn ? Number(lineQuantities[line.lineKey] || 0) : 0,
+        };
+        if (!isLbLine(line)) return base;
+        const w = weighIns[line.lineKey] || emptyWeighIn();
+        const total = weighInLb(densities, line.materialId, w);
+        const d = densityOf(densities, line.materialId);
+        return {
+          ...base,
+          actualQty: isReturn ? 0 : total,
+          returnQty: isReturn ? total : 0,
+          sealedContainers: sealedSummary(line.materialId, w),
+          partialLb: round1(Number(w.partial) || 0),
+          prelaunchPartialLb: !isReturn && w.firstWeigh ? round1(Number(w.partial) || 0) : 0,
+          density: d,
+          gallonsEquiv: d ? Math.round((total / d) * 100) / 100 : 0,
+        };
+      }),
     };
+
+    if (testMode) {
+      // Test version: keep the loadout on this phone so Return can use it. Nothing goes to the tracker sheet.
+      const stored = testLoadouts();
+      if (!isReturn) {
+        const jobId = `TEST-${payload.jobId}`;
+        const entry = { jobId, jobName: `${payload.jobName} (test)`, crewLead, crewMembers: payload.crewMembers, workDate,
+          systemId: payload.systemId, systemName: payload.systemName, squareFeet: payload.squareFeet, flakeId: payload.flakeId,
+          lines: payload.lines, timestamp: new Date().toLocaleString() };
+        saveTestLoadouts([entry].concat(stored.filter((j) => j.jobId !== jobId)));
+        setStatus({ type: "success", text: "Test loadout saved on this phone only. Switch to Return materials to finish the test." });
+      } else {
+        saveTestLoadouts(stored.filter((j) => j.jobId !== selectedReturnJob.jobId));
+        const summary = payload.lines.map((l, i) => {
+          const loaded = Number(submissionLines[i].actualQty || 0);
+          const used = loaded - l.returnQty;
+          const waste = used - l.expectedUse;
+          return `${l.materialName}: used ${lb(used)} ${l.unit} vs ${lb(l.expectedUse)} expected (${waste >= 0 ? "+" : ""}${lb(waste)})`;
+        }).join("\n");
+        setOpenJobs((current) => current.filter((job) => job.jobId !== selectedReturnJob.jobId));
+        setSelectedReturnJob(null);
+        setCustomerName("");
+        setLineQuantities({});
+        setWeighIns({});
+        setStatus({ type: "success", text: `Test return done (not saved to the sheet).\n${summary}` });
+      }
+      setSignature("");
+      setNotes("");
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -633,6 +875,7 @@ export default function App() {
         setSelectedReturnJob(null);
         setCustomerName("");
         setLineQuantities({});
+        setWeighIns({});
       }
     } catch (error) {
       setStatus({ type: "error", text: error.message || "Could not submit. Check connection and try again." });
@@ -673,6 +916,12 @@ export default function App() {
         <div className="headerText">Load, return, and sign off materials and crew.</div>
       </div>
       <div className="accentBar" />
+      {testMode && (
+        <div className="testBanner">
+          TEST VERSION, liquids in pounds. Loadouts and returns stay on this phone and are not saved to the tracker sheet.
+          Densities: {Object.keys(densities).length ? "from the Densities tab" : "Simiron SDS values (Densities tab not set up yet)"}.
+        </div>
+      )}
 
       <main className="main">
         <div className="modeToggle" role="tablist" aria-label="Mode">
@@ -717,6 +966,27 @@ export default function App() {
                 </div>
               )}
 
+              {lbMode && takesPolyaspartic && (
+                <div>
+                  <SelectField label="Polyaspartic speed *" value={paSpeedId} onChange={setPaSpeedId}>
+                    <option value="">Pick the speed</option>
+                    {PA_SPEEDS.map((sp) => <option key={sp.id} value={sp.id}>{sp.label}</option>)}
+                  </SelectField>
+                  <div className="fieldHint baseKeyHint">Each speed is its own inventory item, so we can see which speeds are on the shelf before the weather turns.</div>
+                </div>
+              )}
+
+              {lbMode && takesSl1100 && (
+                <>
+                  <SelectField label="1100SL base color" value={sl1100ColorId} onChange={setSl1100ColorId}>
+                    {SL1100_COLORS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+                  </SelectField>
+                  <SelectField label="1100SL activator" value={sl1100ActivatorId} onChange={setSl1100ActivatorId}>
+                    {SL1100_ACTIVATORS.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
+                  </SelectField>
+                </>
+              )}
+
               {hasFlake && (
                 <>
                   <SelectField label="Flake or quartz" value={flakeTypeId} onChange={chooseFlakeType}>
@@ -741,7 +1011,10 @@ export default function App() {
               {sf > 0 ? (
                 <section className="results">
                   <div className="resultsLabel">Use vs. load on trailer</div>
-                  {lines.map((line) => <MaterialCard key={line.lineKey} line={line} value={lineQuantities[line.lineKey]} onChange={handleQtyChange} />)}
+                  {lbMode && <div className="fieldHint lbHint">Liquids are in pounds. Count sealed containers (never weigh them). Weigh an opened container and type the pounds.</div>}
+                  {lines.map((line) => isLbLine(line)
+                    ? <LbMaterialCard key={line.lineKey} line={line} densities={densities} value={weighIns[line.lineKey]} onChange={handleWeighIn} />
+                    : <MaterialCard key={line.lineKey} line={line} value={lineQuantities[line.lineKey]} onChange={handleQtyChange} />)}
                 </section>
               ) : (
                 <div className="emptyBox">Enter square footage to calculate materials.</div>
@@ -773,12 +1046,14 @@ export default function App() {
                   {crewSection}
                   <section className="results">
                     <div className="resultsLabel">Return quantities</div>
-                    {returnLines.map((line) => <ReturnMaterialCard key={line.lineKey} line={line} value={lineQuantities[line.lineKey]} onChange={handleQtyChange} />)}
+                    {returnLines.map((line) => isLbLine(line)
+                      ? <LbReturnCard key={line.lineKey} line={line} densities={densities} value={weighIns[line.lineKey]} onChange={handleWeighIn} />
+                      : <ReturnMaterialCard key={line.lineKey} line={line} value={lineQuantities[line.lineKey]} onChange={handleQtyChange} />)}
                   </section>
                   <div className="field">
                     <Label>{needsReturnExplanation ? "Usage explanation *" : "Usage explanation"}</Label>
                     <textarea className="notes" value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Required if returned amount is above or below expected return. Example: extra coat, spill, shortage, change order, or material not used." />
-                    <div className="fieldHint">Expected return is the safety margin. Explain any over-use or under-use.</div>
+                    <div className="fieldHint">{returnLines.some(isLbLine) ? `Pounds: explain when what came back is more than ${LB_TOLERANCE} lb off the expected amount.` : "Expected return is the safety margin. Explain any over-use or under-use."}</div>
                   </div>
                 </>
               )}
@@ -867,7 +1142,21 @@ select:focus, .textInput:focus, .notes:focus { border-color: ${PRIMARY}; }
 .returnSummaryGrid { display: grid; gap: 4px; font-size: 12px; color: #666; }
 .returnMetrics { display: grid; gap: 4px; margin-top: 10px; padding: 10px; background: #f6f6f6; border-radius: 10px; font-size: 12px; color: #666; }
 .returnQtyInputWrap { grid-template-columns: 1fr 110px 44px; }
-.status { border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; font-weight: 700; }
+.testBanner { background: #fef3c7; color: #92400e; padding: 10px 16px; font-size: 13px; font-weight: 700; line-height: 1.35; }
+.lbHint { margin: -4px 0 10px; color: #555; }
+.lbNum { font-size: 38px; }
+.loadedHeading { margin-top: 12px; }
+.weighIn { margin-top: 8px; display: grid; gap: 8px; }
+.sealedRow { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #f6f6f6; border-radius: 10px; padding: 8px 10px; }
+.sealedLabel { font-weight: 700; font-size: 14px; }
+.sealedLabel span, .subHint { display: block; font-weight: 500; font-size: 11px; color: #888; }
+.stepper { display: grid; grid-template-columns: 40px 44px 40px; align-items: center; }
+.stepper button { height: 40px; border: 2px solid #ddd; background: #fff; border-radius: 10px; font-size: 22px; font-weight: 800; color: ${DARK}; }
+.stepperNum { text-align: center; font-family: 'Barlow Condensed', sans-serif; font-size: 24px; font-weight: 900; }
+.checkRow { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: #92400e; background: #fef3c7; border-radius: 8px; padding: 8px 10px; }
+.checkRow input { margin-top: 2px; width: 18px; height: 18px; }
+.weighTotal { text-align: right; font-size: 14px; color: #555; }
+.status { white-space: pre-line; border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; font-weight: 700; }
 .status.success { background: #dcfce7; color: ${GREEN}; border: 1px solid #86efac; }
 .status.error { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
 .submitButton { width: 100%; border: 0; background: ${ACCENT}; color: ${DARK}; border-radius: 12px; padding: 15px 18px; font-family: 'Barlow Condensed', sans-serif; font-size: 18px; font-weight: 900; text-transform: uppercase; letter-spacing: 1.5px; }

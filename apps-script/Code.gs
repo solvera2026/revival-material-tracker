@@ -29,7 +29,67 @@ const SHEETS = {
   crewDays: "Crew Days",
   roster: "Crew Roster",
   weekly: "Waste Report",
+  densities: "Densities",
+  liquidInventory: "Liquid Inventory (lb)",
 };
+
+// ---------- Liquids in pounds (launch Monday, Jan 4, 2027) ----------
+// The app weighs liquids in pounds from this date. Gallon entries before it stay as they are.
+const POUNDS_FROM = "2027-01-04";
+const LB_TOLERANCE = 2;   // waste within 2 lb of expected is ON TARGET (the scale reads to 0.1 lb)
+
+// Densities tab: the app reads column C. Luke weighs one gallon of each on Jan 3 and types his number in column D;
+// if it differs from the SDS, put the number to use in column C.
+const DENSITY_HEADERS = ["Density Key", "Material", "Lb per Gallon (used by the app)", "Luke's weighed gallon (lb)", "SDS value", "Notes"];
+const SEED_DENSITIES = [
+  ["POLYUREA_ISO", "Polyurea Basecoat Part A (ISO)", 9.43, "", 9.43, ""],
+  ["POLYUREA_POLYOL", "Polyurea Basecoat Polyol Base (all colors)", 8.73, "", 8.73, ""],
+  ["PA_HS_BASE", "Polyaspartic HS Base (slow, medium, fast, extra slow)", 8.51, "", 8.51, ""],
+  ["PA_HS_ACT", "Polyaspartic HS Activator", 9.60, "", 9.60, ""],
+  ["HWU_BASE", "High Wear Urethane Clear Satin Base", 9.60, "", 9.60, ""],
+  ["HWU_ACT", "High Wear Urethane Clear Satin Activator", 8.80, "", 8.80, ""],
+  ["MVB_BASE", "MVB Base", 9.26, "", 9.26, ""],
+  ["MVB_ACT", "MVB Activator", 8.35, "", 8.35, "SDS gives only 1.0 g/cm3. Check Luke's weighed gallon."],
+  ["FC1150_BASE", "1150FC Base (all colors)", 10.60, "", 10.60, "2016 SDS. Check Luke's weighed gallon."],
+  ["FC1150_ACT", "1150FC Activator", 8.43, "", 8.43, ""],
+  ["SL1100_BASE_CLEAR", "1100SL Base - Clear", 9.60, "", 9.60, ""],
+  ["SL1100_BASE_LIGHT_GRAY", "1100SL Base - Light Gray", 10.60, "", 10.60, ""],
+  ["SL1100_BASE_HAZE_GRAY", "1100SL Base - Haze Gray", 10.60, "", 10.60, ""],
+  ["SL1100_ACT", "1100SL Activator", 8.43, "", 8.43, ""],
+  ["SL1100_FAST_ACT", "1100SL Fast Activator", 8.43, "", 8.43, ""],
+];
+
+// Every item weighed in pounds (same IDs as src/pounds.js in the app): [Material ID, name, density key]
+const LB_ITEMS = [
+  ["POLYUREA_POLYOL_GRAY", "Polyurea Polyol Base - Gray", "POLYUREA_POLYOL"],
+  ["POLYUREA_POLYOL_TAN", "Polyurea Polyol Base - Tan", "POLYUREA_POLYOL"],
+  ["POLYUREA_POLYOL_CLEAR", "Polyurea Polyol Base - Clear", "POLYUREA_POLYOL"],
+  ["POLYUREA_ISO", "Polyurea Part A (ISO)", "POLYUREA_ISO"],
+  ["FC1150_BASE_GRAY", "1150FC Base - Gray", "FC1150_BASE"],
+  ["FC1150_BASE_TAN", "1150FC Base - Tan", "FC1150_BASE"],
+  ["FC1150_BASE_CLEAR", "1150FC Base - Clear", "FC1150_BASE"],
+  ["FC1150_ACT", "1150FC Activator", "FC1150_ACT"],
+  ["MVB_BASE", "MVB Base", "MVB_BASE"],
+  ["MVB_ACT", "MVB Activator", "MVB_ACT"],
+  ["SL1100_BASE_CLEAR", "1100SL Base - Clear", "SL1100_BASE_CLEAR"],
+  ["SL1100_BASE_LIGHT_GRAY", "1100SL Base - Light Gray", "SL1100_BASE_LIGHT_GRAY"],
+  ["SL1100_BASE_HAZE_GRAY", "1100SL Base - Haze Gray", "SL1100_BASE_HAZE_GRAY"],
+  ["SL1100_ACT", "1100SL Activator", "SL1100_ACT"],
+  ["SL1100_FAST_ACT", "1100SL Fast Activator", "SL1100_FAST_ACT"],
+  ["PA_HS_BASE_XSLOW", "Polyaspartic HS Base - Extra Slow", "PA_HS_BASE"],
+  ["PA_HS_BASE_SLOW", "Polyaspartic HS Base - Slow", "PA_HS_BASE"],
+  ["PA_HS_BASE_MEDIUM", "Polyaspartic HS Base - Medium", "PA_HS_BASE"],
+  ["PA_HS_BASE_FAST", "Polyaspartic HS Base - Fast", "PA_HS_BASE"],
+  ["PA_HS_ACT", "Polyaspartic HS Activator", "PA_HS_ACT"],
+  ["HWU_BASE", "High Wear Urethane Base", "HWU_BASE"],
+  ["HWU_ACT", "High Wear Urethane Activator", "HWU_ACT"],
+];
+
+// Liquid Inventory (lb): sealed stock counts as label gallons x density (columns E and F are typed in by hand).
+// Opened containers enter at their real weight the first time they're loaded out after launch (column H).
+const INVENTORY_HEADERS = ["Material ID", "Material", "Lb per Gallon", "Density Key",
+  "Sealed gal on hand at launch (label size, type in)", "Sealed gal received since launch (type in)", "Sealed lb",
+  "Opened containers, first weigh (lb)", "Loaded since launch (lb)", "Returned since launch (lb)", "On hand (lb)", "On hand (gal equiv)"];
 
 // Revival Crew Schedule (DripJobs -> Zapier): the jobs crews load out for. Job ID = DripJobs project ID.
 const SCHEDULE_SHEET_ID = "1I_P4Ypy9L5Wqp6TGYf8VgoqAExRhH5ftH2pVn1q_jJM";
@@ -45,7 +105,8 @@ const TX_HEADERS = [
   "Timestamp", "Entry ID", "Action", "Job ID", "Job Name", "Crew Lead", "Crew Members", "Work Date",
   "System ID", "System Name", "Square Feet", "Flake ID", "Material ID", "Material Name",
   "Category", "Unit", "Expected Use", "Safety Qty", "Recommended Load", "Actual Qty",
-  "Return Qty", "Waste Qty", "Waste %", "Signature", "Notes", "Source", "Add-ons", "Coated Sq Ft"
+  "Return Qty", "Waste Qty", "Waste %", "Signature", "Notes", "Source", "Add-ons", "Coated Sq Ft",
+  "Sealed Containers", "Partial Lb", "Pre-launch Partial Lb", "Density (lb/gal)", "Gallons Equiv"
 ];
 
 // One row per person per job per day. The job labor report joins this to Gusto hours.
@@ -69,7 +130,7 @@ const SEED_ROSTER = [
 
 const WEEKLY_HEADERS = [
   "Report Timestamp", "Week Start", "Week End", "Material ID", "Material Name",
-  "Expected Use", "Consumed", "Waste Qty", "Waste %", "Status"
+  "Expected Use", "Consumed", "Waste Qty", "Waste %", "Status", "Unit"
 ];
 
 /** Makes a long random token, saves it as the REVIVAL_API_TOKEN script property, and shows it in the Execution log to copy into Netlify. */
@@ -91,6 +152,17 @@ function setupWorkbook() {
   return { ok: true, spreadsheetId: ss.getId(), sheetNames: SHEETS };
 }
 
+/** Run once after pasting this version: adds the Densities and Liquid Inventory (lb) tabs and the new triggers. */
+function setupPounds() {
+  ensureCoreSheets_();
+  ensureTxHeaders_(getSpreadsheet_().getSheetByName(SHEETS.transactions));
+  const weekly = getSpreadsheet_().getSheetByName(SHEETS.weekly);
+  if (!String(weekly.getRange(1, WEEKLY_HEADERS.length).getValue()).trim()) weekly.getRange(1, WEEKLY_HEADERS.length).setValue("Unit");
+  refreshLiquidInventory();
+  installTriggers();
+  return { ok: true };
+}
+
 function seedRoster_() {
   const sheet = getSpreadsheet_().getSheetByName(SHEETS.roster);
   if (sheet.getLastRow() > 1) return;
@@ -105,6 +177,7 @@ function doGet(e) {
     if (action === "openJobs") return json_({ ok: true, jobs: listOpenJobs_() });
     if (action === "scheduledJobs") return json_({ ok: true, jobs: listScheduledJobs_() });
     if (action === "roster") return json_({ ok: true, roster: listRoster_() });
+    if (action === "densities") return json_({ ok: true, densities: listDensities_() });
     if (action === "health") return json_({ ok: true, message: "Revival Apps Script backend is online." });
     return json_({ ok: false, error: "Unknown GET action." });
   } catch (error) {
@@ -152,8 +225,12 @@ function submitSignoff_(payload, action) {
     action === "RETURN" ? line.returnQty : 0,
     "", "", String(payload.signature || "").trim(), String(payload.notes || "").trim(), "Netlify app",
     String(payload.addons || "").trim(), number_(payload.coatedSquareFeet) || "",
+    line.sealedContainers, line.partialLb || "", line.prelaunchPartialLb || "", line.density || "", line.gallonsEquiv || "",
   ]);
   appendRows_(sheet, rows, TX_HEADERS.length);
+  if (lines.some(l => l.unit === "lb")) {
+    try { refreshLiquidInventory(); } catch (err) { console.error("Liquid inventory: " + err.message); }
+  }
 
   // Who worked the job that day (lead + crew). A return re-confirms the crew for the last day.
   const crewRows = [[workDate, jobId, jobName, lead, "Lead", action === "LOADOUT" ? "Loadout" : "Return", entryId, timestamp]]
@@ -189,7 +266,77 @@ function normalizeLine_(line) {
     recommendedLoad: number_(line.recommendedLoad),
     actualQty: number_(line.actualQty),
     returnQty: number_(line.returnQty),
+    sealedContainers: String(line.sealedContainers || "").trim(),
+    partialLb: number_(line.partialLb),
+    prelaunchPartialLb: number_(line.prelaunchPartialLb),
+    density: number_(line.density),
+    gallonsEquiv: number_(line.gallonsEquiv),
   };
+}
+
+/** Density key -> lb per gallon from the Densities tab (column C). Empty when the tab can't be read. */
+function listDensities_() {
+  const out = {};
+  const sheet = getSpreadsheet_().getSheetByName(SHEETS.densities);
+  if (!sheet || sheet.getLastRow() < 2) return out;
+  sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues().forEach(r => {
+    const key = String(r[0] || "").trim();
+    const v = Number(r[2]);
+    if (key && v > 0) out[key] = v;
+  });
+  return out;
+}
+
+function seedDensities_() {
+  const sheet = getSpreadsheet_().getSheetByName(SHEETS.densities);
+  if (sheet.getLastRow() > 1) return;
+  sheet.getRange(2, 1, SEED_DENSITIES.length, DENSITY_HEADERS.length).setValues(SEED_DENSITIES);
+  sheet.getRange(2, 3, SEED_DENSITIES.length, 1).setNumberFormat("0.00").setBackground("#fff7db");
+  sheet.setFrozenRows(1);
+}
+
+/**
+ * Rebuilds the Liquid Inventory (lb) tab. Keeps what was typed in columns E and F, fills H-J from Crew Entries since
+ * launch, and leaves the formulas to do the rest, so a density change on the Densities tab flows through.
+ * Runs after every pounds sign-off and every morning; run it by hand any time.
+ */
+function refreshLiquidInventory() {
+  const ss = getSpreadsheet_();
+  const sheet = ensureSheetWithHeaders_(SHEETS.liquidInventory, INVENTORY_HEADERS);
+  const typed = {};
+  if (sheet.getLastRow() > 1) {
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, 6).getValues().forEach(r => {
+      const id = String(r[0] || "").trim();
+      if (id) typed[id] = [r[4], r[5]];
+    });
+  }
+  const totals = {};
+  LB_ITEMS.forEach(i => { totals[i[0]] = { first: 0, loaded: 0, returned: 0 }; });
+  getTransactionObjects_().forEach(row => {
+    const id = String(row["Material ID"] || "").trim();
+    if (!totals[id] || String(row.Unit || "") !== "lb") return;
+    if (row.Action === "LOADOUT") {
+      totals[id].loaded += number_(row["Actual Qty"]);
+      totals[id].first += number_(row["Pre-launch Partial Lb"]);
+    }
+    if (row.Action === "RETURN") totals[id].returned += number_(row["Return Qty"]);
+  });
+  const rows = LB_ITEMS.map((item, i) => {
+    const r = i + 2;
+    const t = totals[item[0]];
+    const keep = typed[item[0]] || ["", ""];
+    return [item[0], item[1], `=IFERROR(VLOOKUP(D${r},'${SHEETS.densities}'!A:C,3,FALSE),"")`, item[2], keep[0], keep[1],
+      `=IFERROR((N(E${r})+N(F${r}))*C${r},0)`, round2_(t.first), round2_(t.loaded), round2_(t.returned),
+      `=G${r}+H${r}-I${r}+J${r}`, `=IFERROR(K${r}/C${r},"")`];
+  });
+  if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, INVENTORY_HEADERS.length).clearContent();
+  sheet.getRange(2, 1, rows.length, INVENTORY_HEADERS.length).setValues(rows);
+  sheet.getRange(2, 5, rows.length, 2).setBackground("#fff7db");
+  sheet.getRange(2, 3, rows.length, 1).setNumberFormat("0.00");
+  sheet.getRange(2, 7, rows.length, 5).setNumberFormat("0.0");
+  sheet.getRange(2, 12, rows.length, 1).setNumberFormat("0.00");
+  sheet.setFrozenRows(1);
+  return { ok: true, items: rows.length };
 }
 
 function listRoster_() {
@@ -370,8 +517,10 @@ function weeklyWasteReport() {
     if (action === "LOADOUT" && !returnedJobs[jobId]) return;
     const materialId = String(row["Material ID"] || "").trim();
     if (!materialId) return;
-    if (!aggregates[materialId]) {
-      aggregates[materialId] = {
+    // gallon and pound rows never add together (the week a job loaded in gallons and returned after launch)
+    const aggKey = materialId + "|" + String(row.Unit || "");
+    if (!aggregates[aggKey]) {
+      aggregates[aggKey] = {
         materialId: materialId,
         materialName: row["Material Name"] || "",
         unit: row.Unit || "",
@@ -381,20 +530,20 @@ function weeklyWasteReport() {
       };
     }
     if (action === "LOADOUT") {
-      aggregates[materialId].expected += number_(row["Expected Use"]);
-      aggregates[materialId].loaded += number_(row["Actual Qty"]);
+      aggregates[aggKey].expected += number_(row["Expected Use"]);
+      aggregates[aggKey].loaded += number_(row["Actual Qty"]);
     }
     if (action === "RETURN") {
-      aggregates[materialId].returned += number_(row["Return Qty"]);
+      aggregates[aggKey].returned += number_(row["Return Qty"]);
     }
   });
 
-  const summaries = Object.keys(aggregates).map(materialId => {
-    const item = aggregates[materialId];
+  const summaries = Object.keys(aggregates).map(aggKey => {
+    const item = aggregates[aggKey];
     const consumed = item.loaded - item.returned;
     const waste = consumed - item.expected;
     const wastePct = item.expected ? waste / item.expected : 0;
-    const tolerance = item.unit === "kit" ? 0 : 0.25;
+    const tolerance = item.unit === "kit" ? 0 : item.unit === "lb" ? LB_TOLERANCE : 0.25;
     const status = Math.abs(waste) <= tolerance ? "ON TARGET" : (waste > 0 ? "WASTEFUL" : "UNDER TARGET");
     return {
       materialId: item.materialId,
@@ -404,6 +553,7 @@ function weeklyWasteReport() {
       waste: round2_(waste),
       wastePct: wastePct,
       status: status,
+      unit: item.unit,
     };
   });
 
@@ -426,6 +576,7 @@ function appendWeeklySummary_(reportTime, weekStart, weekEnd, summaries) {
     item.waste,
     item.wastePct,
     item.status,
+    item.unit,
   ]);
   appendRows_(sheet, rows, WEEKLY_HEADERS.length);
 }
@@ -437,12 +588,13 @@ function sendWeeklyEmail_(reportTime, weekStart, weekEnd, summaries, openJobs) {
     <tr>
       <td>${escapeHtml_(item.materialId)}</td>
       <td>${escapeHtml_(item.materialName)}</td>
+      <td>${escapeHtml_(item.unit)}</td>
       <td style="text-align:right;">${item.expected.toFixed(2)}</td>
       <td style="text-align:right;">${item.consumed.toFixed(2)}</td>
       <td style="text-align:right;">${item.waste.toFixed(2)}</td>
       <td style="text-align:right;">${(item.wastePct * 100).toFixed(1)}%</td>
       <td><strong>${escapeHtml_(item.status)}</strong></td>
-    </tr>`).join("") : `<tr><td colspan="7">No completed loadout/return pairs were found for this week.</td></tr>`;
+    </tr>`).join("") : `<tr><td colspan="8">No completed loadout/return pairs were found for this week.</td></tr>`;
 
   const openJobText = openJobs.length
     ? `<p><strong>Missing return sign-off:</strong> ${openJobs.map(escapeHtml_).join(", ")}. These jobs were excluded from waste totals until returns are signed.</p>`
@@ -456,7 +608,7 @@ function sendWeeklyEmail_(reportTime, weekStart, weekEnd, summaries, openJobs) {
       ${openJobText}
       <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;">
         <thead style="background:#1a1a1a;color:#ffffff;">
-          <tr><th>Material ID</th><th>Material</th><th>Expected Use</th><th>Consumed</th><th>Waste Qty</th><th>Waste %</th><th>Status</th></tr>
+          <tr><th>Material ID</th><th>Material</th><th>Unit</th><th>Expected Use</th><th>Consumed</th><th>Waste Qty</th><th>Waste %</th><th>Status</th></tr>
         </thead>
         <tbody>${tableRows}</tbody>
       </table>
@@ -492,7 +644,11 @@ function installTriggers() {
   [ScriptApp.WeekDay.MONDAY, ScriptApp.WeekDay.TUESDAY, ScriptApp.WeekDay.WEDNESDAY, ScriptApp.WeekDay.THURSDAY, ScriptApp.WeekDay.FRIDAY].forEach(day => {
     ScriptApp.newTrigger("dailyMissingSignoffs").timeBased().onWeekDay(day).atHour(CONFIG.dailyCheckHour).nearMinute(0).inTimezone(CONFIG.timezone).create();
   });
-  return { ok: true, message: "Friday waste report and weekday 7 AM missing sign-off check installed." };
+  ScriptApp.getProjectTriggers().forEach(trigger => {
+    if (trigger.getHandlerFunction() === "refreshLiquidInventory") ScriptApp.deleteTrigger(trigger);
+  });
+  ScriptApp.newTrigger("refreshLiquidInventory").timeBased().everyDays(1).atHour(6).inTimezone(CONFIG.timezone).create();
+  return { ok: true, message: "Friday waste report, weekday 7 AM missing sign-off check and 6 AM liquid inventory refresh installed." };
 }
 
 /** "2026-10-28", "2026-10-28 8:30:00", a Date, or "10/28/26" -> "2026-10-28" in Iowa time; "" if unreadable */
@@ -665,6 +821,8 @@ function ensureCoreSheets_() {
   ensureSheetWithHeaders_(SHEETS.weekly, WEEKLY_HEADERS);
   ensureSheetWithHeaders_(SHEETS.crewDays, CREW_DAYS_HEADERS);
   ensureSheetWithHeaders_(SHEETS.roster, ROSTER_HEADERS);
+  ensureSheetWithHeaders_(SHEETS.densities, DENSITY_HEADERS);
+  seedDensities_();
 }
 
 function migrateSheetNamesForProductionView_() {
